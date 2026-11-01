@@ -313,11 +313,24 @@ def _polylen(pts):
     return sum(math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
 
 
+def linked_pairs(data) -> list[tuple[str, str]]:
+    """Symmetric (mirror-linked) piece pairs from SymmetricDataList, as sorted name pairs."""
+    names = {p["ID"]: p["Name"] for p in data.get("PatternList", [])}
+    pairs = set()
+    for e in data.get("SymmetricDataList", []):
+        a, b = names.get(e.get("OriginPatternID")), names.get(e.get("SymmetricPatternID"))
+        if a and b and a != b:
+            pairs.add(tuple(sorted((a, b))))
+    return sorted(pairs)
+
+
 def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
-    """{"pieces": {name: steps}, "rebuild": {name: [why]}, "unsupported": [...]}."""
+    """{"pieces": {name: steps}, "rebuild": {name: [why]}, "unsupported": [...],
+    "follows": {partner: leader}, "mirror_only": [partners whose JSON target is ignored]}.
+    In a mirror-linked pair CLO repeats every move on the partner, so only one side is moved."""
     live = {p["Name"]: p for p in live_data.get("PatternList", [])}
     target = {p["Name"]: p for p in target_data.get("PatternList", [])}
-    out = {"pieces": {}, "rebuild": {}, "unsupported": []}
+    out = {"pieces": {}, "rebuild": {}, "unsupported": [], "follows": {}, "mirror_only": [], "notes": []}
     for which, data in (("CLO", live_data), ("JSON", target_data)):
         names = [p["Name"] for p in data.get("PatternList", [])]
         dup = sorted({n for n in names if names.count(n) > 1})
@@ -334,6 +347,20 @@ def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
         elif pp["kind"] == "rebuild":
             out["rebuild"][n] = pp["why"]
         out["unsupported"].extend(pp["unsupported"])
+    for a, b in linked_pairs(live_data):
+        if a in out["rebuild"] or b in out["rebuild"]:
+            out["notes"].append(f"{a}/{b} are mirror-linked; a rebuilt piece loses its link")
+            continue
+        ma, mb = a in out["pieces"], b in out["pieces"]
+        if ma and mb:
+            out["follows"][b] = a
+            del out["pieces"][b]
+        elif ma or mb:
+            lead, part = (a, b) if ma else (b, a)
+            out["follows"][part] = lead
+            out["mirror_only"].append(part)
+            out["notes"].append(f"{part} is mirror-linked to {lead}: it will mirror {lead}'s change; "
+                                f"its outline in the JSON is not applied")
     # Seams: those on rebuilt pieces are re-sewn from the JSON; every other seam must match already.
     rb = set(out["rebuild"])
     keep = lambda topo: [s for s in topo if not any(side[0] in rb for side in s)]
@@ -368,47 +395,59 @@ def _point_at(piece, kind, idx, f):
     return dense[-1]
 
 
-def seam_direction_errors(after_data, target_data, tol=3.0) -> list[str]:
-    """Seams whose two sides run against each other differently than in the JSON (would twist)."""
-    def pairs(data):
+def stale_seams(data) -> list:
+    """Seams whose LengthParam no longer fits the edge it names (perimeter changed, positions
+    not recalculated). Returned as the same keys seam_direction_errors uses."""
+    pieces = {p["Name"]: p for p in data.get("PatternList", [])}
+    out = []
+    for s in seams_touching(data, set(pieces)):
+        if any(k == "edge" and local_span(pieces[n], i, sd) is None for n, k, i, sd in s["sides"]):
+            out.append(tuple(sorted((n, k, i) for n, k, i, _ in s["sides"])))
+    return out
+
+
+def seam_direction_errors(after_data, target_data, tol=0.03) -> list[str]:
+    """Seams whose sides sit on different parts of their edges, or run against each other
+    differently, than in the JSON (a reversed side twists the garment). Compared per edge as
+    (start, end) fractions of the edge with a tolerance, so small drift in the JSON's seam positions
+    after an edge changed length is tolerated; seams whose positions don't fit their edge at all
+    are skipped (see stale_seams)."""
+    def table(data):
         pieces = {p["Name"]: p for p in data.get("PatternList", [])}
         out = {}
         for s in seams_touching(data, set(pieces)):
-            key = tuple(sorted((n, k, i) for n, k, i, _ in s["sides"]))
-            ends = []
-            for n, k, i, side in s["sides"]:
-                a = _point_at(pieces[n], k, i, side["LengthParam"]["fStart"])
-                b = _point_at(pieces[n], k, i, side["LengthParam"]["fEnd"])
-                ends.append(((n, k, i), a, b))
-            ends.sort(key=lambda e: e[0])
-            out.setdefault(key, []).append(ends)
+            sides = sorted(s["sides"], key=lambda sd: (sd[0], sd[1], sd[2]))
+            key = tuple((n, k, i) for n, k, i, _ in sides)
+            spans = [local_span(pieces[n], i, sd) if k == "edge" else None for n, k, i, sd in sides]
+            out.setdefault(key, []).append(spans)
         return out
+
+    def same(a, b):
+        if None in a or None in b:
+            return True                              # internal lines / stale: not compared
+        close = all(abs(x[0] - y[0]) < tol and abs(x[1] - y[1]) < tol for x, y in zip(a, b))
+        rel_a, rel_b = a[0][2] == a[1][2], b[0][2] == b[1][2]   # do the two sides run the same way?
+        return close and rel_a == rel_b
+
+    got_t, want_t = table(after_data), table(target_data)
     bad = []
-    pa, pt = pairs(after_data), pairs(target_data)
-    for key, tl in pt.items():
-        for want in tl:
-            if any(None in (e[1], e[2]) for e in want):
+    for key, wants in want_t.items():
+        for w in wants:
+            if None in w:
                 continue
-            ok = False
-            for got in pa.get(key, []):
-                if any(None in (e[1], e[2]) for e in got):
-                    continue
-                same = all(math.dist(g[1], w[1]) < tol and math.dist(g[2], w[2]) < tol for g, w in zip(got, want))
-                flipped = all(math.dist(g[1], w[2]) < tol and math.dist(g[2], w[1]) < tol for g, w in zip(got, want))
-                if same or flipped:
-                    ok = True
-                    break
-            if not ok:
+            if not any(same(g, w) for g in got_t.get(key, [])):
                 bad.append(f"seam {key}: sewn in a different direction or position than in the JSON")
     return bad
 
-
 # ------------------------------------------------------------------ running against CLO
-def verify(after_data, target_data, tol=1.0, curve_tol=CURVE_TOL) -> list[str]:
-    """Differences between the garment after applying and the target: outlines and seam layout."""
+def verify(after_data, target_data, tol=1.0, curve_tol=CURVE_TOL, skip=()) -> list[str]:
+    """Differences between the garment after applying and the target: outlines and seam layout.
+    Pieces in `skip` (mirror-linked partners that follow another piece) are not compared."""
     after = {p["Name"]: p for p in after_data.get("PatternList", [])}
     bad = []
     for t in target_data.get("PatternList", []):
+        if t["Name"] in skip:
+            continue
         a = after.get(t["Name"])
         if a is None:
             bad.append(f"{t['Name']}: missing after applying")
@@ -558,8 +597,15 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
     live = export(before_path)
     p = plan(live, target, tol)
     report = {"json": json_path, "planned_moves": {n: len(s) for n, s in p["pieces"].items()},
-              "needs_rebuild": p["rebuild"], "unsupported": list(p["unsupported"]),
-              "live_before": before_path, "warnings": []}
+              "mirrored_by_clo": p["follows"], "needs_rebuild": p["rebuild"],
+              "unsupported": list(p["unsupported"]), "live_before": before_path,
+              "warnings": list(p["notes"])}
+    st = stale_seams(target)
+    if st:
+        report["warnings"].append(f"{len(st)} seam(s) in the JSON have positions that don't fit their edges "
+                                  "(LengthParam not recalculated after an edge changed). CLO's seams follow "
+                                  "their edges anyway, so this only matters for rebuilt pieces; their seam "
+                                  "direction is not checked: " + ", ".join(str(k) for k in st[:4]))
     if p["rebuild"] and not rebuild:
         report["unsupported"].append("pieces need rebuilding (pass rebuild=True): " + ", ".join(sorted(p["rebuild"])))
     if dry_run:
@@ -667,7 +713,7 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
     # 5. verify
     after = export(os.path.join(work_dir, "apply_live_after.json"))
     report["live_after"] = os.path.join(work_dir, "apply_live_after.json")
-    report["verify"] = verify(after, target)
+    report["verify"] = verify(after, target, skip=set(p["mirror_only"]))
     if report["verify"]:
         report["status"] = "mismatch"
     else:

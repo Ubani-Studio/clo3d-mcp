@@ -179,3 +179,29 @@ def test_run_dry_and_unsupported(tmp_path):
     r = aj.run(send, str(target_path), str(tmp_path / "w"))
     assert r["status"] == "ok", r
     assert r["moved"] == {"A": 1} and r["verify"] == []
+
+
+def test_stale_seam_positions_are_flagged_not_failed():
+    a, b = piece("A", SQUARE, pid="A"), piece("B", [(200, 0), (300, 0), (300, 100), (200, 100)], pid="B")
+    seam = {"Name": "S", "PairList": [{
+        "First": {"LineID": "A1", "LengthParam": {"fStart": 0.25, "fEnd": 0.5}},
+        "Second": {"LineID": "B3", "LengthParam": {"fStart": 1.0, "fEnd": 0.75}}}]}
+    good = data(a, b, seams=[seam])
+    tall = piece("A", [(0, 0), (300, 0), (300, 100), (0, 100)], pid="A")    # edge 0 longer: 0.25 now off edge 1
+    stale = data(tall, b, seams=[seam])
+    assert aj.stale_seams(good) == [] and len(aj.stale_seams(stale)) == 1
+    assert aj.seam_direction_errors(good, stale) == []
+
+
+def test_linked_pair_moves_one_side_only():
+    right, left = piece("R", SQUARE, pid="R"), piece("L", [(-x, y) for x, y in SQUARE], pid="L")
+    live = data(right, left)
+    live["SymmetricDataList"] = [{"OriginPatternID": "R", "SymmetricPatternID": "L"},
+                                 {"OriginPatternID": "L", "SymmetricPatternID": "R"}]
+    both = data(piece("R", [(0, 0), (100, 0), (100, 140), (0, 100)], pid="R"),
+                piece("L", [(0, 0), (-100, 0), (-100, 140), (0, 100)], pid="L"))
+    p = aj.plan(live, both)
+    assert list(p["pieces"]) == ["L"] and p["follows"] == {"R": "L"} and p["mirror_only"] == []
+    one = data(piece("R", [(0, 0), (100, 0), (100, 140), (0, 100)], pid="R"), left)
+    p = aj.plan(live, one)
+    assert list(p["pieces"]) == ["R"] and p["mirror_only"] == ["L"]
