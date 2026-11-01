@@ -246,9 +246,15 @@ def handle_delete_fabric(params):
 
 def handle_export_obj(params):
     file_path = params["file_path"]
-    # ExportOBJ(path) shows CLO's Export OBJ dialog; ExportOBJ(path, option) is the scripted,
-    # dialog-free variant (like ExportGLB vs ExportGLBWithDialog). Always pass an option.
-    result = export_api.ExportOBJ(file_path, _build_export_option(params.get("options")))
+    options = params.get("options", {})
+    if options:
+        opt = export_api.NewImportExportOption()
+        for key, val in options.items():
+            if hasattr(opt, key):
+                setattr(opt, key, val)
+        result = export_api.ExportOBJ(file_path, opt)
+    else:
+        result = export_api.ExportOBJ(file_path)
     # ExportOBJ returns list[str], not str
     if isinstance(result, list):
         exported = len(result) > 0
@@ -274,14 +280,10 @@ def _build_export_option(options):
 
     Unknown keys are ignored rather than silently changing behaviour.
     """
-    opt = None
-    for mod in [export_api] + [m for m in list(sys.modules.values()) if m is not None]:
-        cls = getattr(mod, "ImportExportOption", None)
-        if cls is not None and callable(cls):
-            opt = cls()
-            break
-    if opt is None:
-        opt = export_api.NewImportExportOption()     # raises AttributeError if absent: caller falls back
+    if hasattr(export_api, "ImportExportOption"):
+        opt = export_api.ImportExportOption()
+    else:
+        opt = export_api.NewImportExportOption()
     for key, val in (options or {}).items():
         if hasattr(opt, key):
             setattr(opt, key, val)
@@ -731,67 +733,6 @@ def handle_call_api(params):
     return {"result": _jsonable(func(*args))}
 
 
-def handle_find_api_class(params):
-    """Where a pybind class (e.g. ImportExportOption) lives among loaded modules. Read-only."""
-    name = params.get("name", "ImportExportOption")
-    hits = []
-    for mn, m in list(sys.modules.items()):
-        if m is None:
-            continue
-        try:
-            if hasattr(m, name):
-                hits.append(mn)
-        except Exception:
-            pass
-    return {"name": name, "modules": hits, "loaded_modules": sorted(k for k in sys.modules if "api" in k.lower() or "marvel" in k.lower() or "clo" in k.lower())}
-
-
-def handle_describe_export_option(params):
-    """Fields of a default ImportExportOption and their values (read-only, no export)."""
-    opt = _build_export_option({})
-    out = {}
-    for k in dir(opt):
-        if k.startswith("_"):
-            continue
-        try:
-            v = getattr(opt, k)
-        except Exception as e:
-            v = "error: " + str(e)
-        if not callable(v):
-            out[k] = _jsonable(v)
-    return {"type": type(opt).__name__, "fields": out}
-
-
-def handle_get_cloth_positions(params):
-    """Draped cloth vertex positions (x, y, z mm) from utility_api.GetClothPositions, which fills
-    the list it is given rather than returning one. Read-only; no dialog. Tries an empty list and
-    a pre-sized one, and reports which (if any) came back filled."""
-    tried = {}
-    sizes = [0] + [int(params["presize"])] if params.get("presize") else [0, 3 * 2_000_000]
-    for n in sizes:
-        buf = [0.0] * n
-        try:
-            r = utility_api.GetClothPositions(buf)
-        except Exception as e:
-            tried[str(n)] = "error: " + str(e)[:200]
-            continue
-        filled = len(buf) != n or any(v != 0.0 for v in buf[:3000])
-        tried[str(n)] = {"returned": _jsonable(r), "len": len(buf), "filled": filled}
-        if filled:
-            if n:                                  # trim trailing zeros of a pre-sized buffer
-                end = len(buf)
-                while end >= 3 and buf[end - 1] == 0.0 and buf[end - 2] == 0.0 and buf[end - 3] == 0.0:
-                    end -= 3
-                buf = buf[:end]
-            path = params.get("file_path")
-            if path:
-                with open(path, "w") as f:
-                    json.dump(buf, f)
-                return {"count": len(buf) // 3, "file_path": path, "tried": tried}
-            return {"count": len(buf) // 3, "positions": buf[: 3 * 20], "tried": tried}
-    return {"count": 0, "tried": tried}
-
-
 def handle_reload_plugin(params):
     """Reload this module from disk in place; the native pump keeps calling poll_once on it.
     Registered only under the pump (dev mode has its own reload, which re-runs the file)."""
@@ -875,9 +816,6 @@ HANDLERS = {
     "add_internal_line": handle_add_internal_line,
     "list_api": handle_list_api,
     "call_api": handle_call_api,
-    "get_cloth_positions": handle_get_cloth_positions,
-    "describe_export_option": handle_describe_export_option,
-    "find_api_class": handle_find_api_class,
 }
 
 if getattr(builtins, "_CLO3D_MCP_NATIVE_PUMP", False):
