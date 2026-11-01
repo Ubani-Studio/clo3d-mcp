@@ -162,6 +162,18 @@ def _point_indices(send):
     return {r["ArrangementName"]: int(r["ArrangementIndex"]) for r in rows}
 
 
+def _project_key(send) -> str:
+    """The open project's file path, which keys the last-import record: a record from one project
+    must never pass the edit check of another. Unsaved projects share "<unsaved>"."""
+    try:
+        path = (send("get_project_info", {}) or {}).get("project_path")
+    except Exception:
+        path = None
+    if not isinstance(path, str) or not path or path == "NULL":
+        return "<unsaved>"
+    return os.path.abspath(path)
+
+
 def run(send, json_path: str, state_path: str | None = None, label: str = "change",
         base_json: str | None = None, force: bool = False, drape: bool = True,
         save_as: str | None = None) -> dict:
@@ -188,7 +200,8 @@ def run(send, json_path: str, state_path: str | None = None, label: str = "chang
         os.remove(live_path)
     api("pattern_api", "ExportPatternJSON", live_path)
     live = json.load(open(live_path)) if os.path.exists(live_path) else {"PatternList": []}
-    base = base_json or registry.get("last_import")
+    project = _project_key(send)
+    base = base_json or registry.get("by_project", {}).get(project)
     if base and os.path.exists(base):
         diffs = _compare(json.load(open(base)), live)
         report["edit_check"] = {"base": base, "differences": diffs}
@@ -256,7 +269,10 @@ def run(send, json_path: str, state_path: str | None = None, label: str = "chang
         report["message"] = "ImportPatternJSON returned False; the garment may be unchanged. Backup: " + backup
         return report
     report["imported"] = imported
-    registry["last_import"] = imported
+    registry.pop("last_import", None)        # pre-2026-11-01 single record: it matched any project
+    registry.setdefault("by_project", {})[project] = imported
+    if save_as:
+        registry["by_project"][os.path.abspath(save_as)] = imported
     json.dump(registry, open(reg_path, "w"), indent=1)
 
     # 5. restore

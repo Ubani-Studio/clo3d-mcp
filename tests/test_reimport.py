@@ -57,3 +57,22 @@ def test_blocks_without_any_record(tmp_path):
         return {"result": True}
     r = reimport.run(send, str(tmp_path / "new.json"))
     assert r["status"] == "blocked"
+
+
+def test_record_from_another_project_does_not_count(tmp_path):
+    """The last-import record is per project: project B is not checked against A's import."""
+    live = {"PatternList": [piece("A", 100, 200)], "SeamLinePairGroupList": []}
+    (tmp_path / "new.json").write_text(json.dumps(live))
+    (tmp_path / "a_import.json").write_text(json.dumps(live))
+    (tmp_path / reimport.REGISTRY).write_text(json.dumps(
+        {"by_project": {"/projects/A.zprj": str(tmp_path / "a_import.json")}}))
+
+    def send(cmd, params=None):
+        if cmd == "get_project_info":
+            return {"project_path": "/projects/B.zprj"}
+        if params and params.get("function") == "ExportPatternJSON":
+            open(params["args"][0], "w").write(json.dumps(live))
+        return {"result": True}
+    r = reimport.run(send, str(tmp_path / "new.json"))
+    assert r["status"] == "blocked"
+    assert r["edit_check"]["base"] is None
