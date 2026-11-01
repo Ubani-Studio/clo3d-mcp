@@ -782,8 +782,8 @@ def apply_pattern_json(json_path: str, dry_run: bool = False, allow_partial: boo
     follow their edges. Pieces are matched by name; the JSON should start from a fresh
     ExportPatternJSON of the open garment.
 
-    Each move is checked first: the outline must never cross itself, because that makes CLO
-    open a modal dialog and stop answering. Moves are reordered or split to stay safe.
+    Each move is checked first so the outline never crosses itself mid-way (CLO would accept the
+    twisted shape silently). Moves are reordered or split to stay valid.
 
     Pieces that corner moves cannot reach (changed curves, edge counts or internal lines) are
     listed under "needs_rebuild". With rebuild=True each is recreated from the JSON: new outline

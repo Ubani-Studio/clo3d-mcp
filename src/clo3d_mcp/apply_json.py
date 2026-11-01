@@ -9,8 +9,9 @@ Verified CLO behaviour (2026.1, see docs/CAPABILITIES.md in the projects folder)
 - MovePatternPoint(piece, i, x, y) takes absolute mm; i counts corner points only, in export order.
 - Curve points of an edge follow its corners, keeping the curve's shape (modelled here as the
   similarity transform that maps the edge's old endpoints to its new ones).
-- A move that leaves the outline crossing itself makes CLO open a modal dialog and stop
-  answering. Every intermediate outline is checked here before its move is sent.
+- Every intermediate outline is checked for self-crossing before its move is sent, so no step
+  leaves a twisted piece behind (CLO itself accepts such shapes silently; they are refused here
+  because they are never a valid pattern).
 
 What it does not do (reported as "unsupported", nothing is changed unless allow_partial):
 pieces added or removed, a changed number of edges or curve points, curve shapes that corner
@@ -214,7 +215,7 @@ def _rebuildable(target) -> list[str]:
     """Reasons a piece cannot be rebuilt from its JSON (empty list: it can)."""
     T = piece_lines(target)
     if not is_simple(T):
-        return [f"{target['Name']}: the target outline crosses itself; refusing (it would hang CLO)"]
+        return [f"{target['Name']}: the target outline crosses itself; refusing"]
     out = []
     for k, ln in enumerate(T):
         types = [t for t, _ in ln[1:-1]]
@@ -255,7 +256,7 @@ def plan_piece(live, target, tol=TOL, curve_tol=CURVE_TOL) -> dict:
         return {"kind": "same", "steps": [], "why": [], "unsupported": []}
     if not is_simple(T):
         return {"kind": "moves", "steps": [], "why": [],
-                "unsupported": [f"{name}: the target outline crosses itself; refusing (it would hang CLO)"]}
+                "unsupported": [f"{name}: the target outline crosses itself; refusing"]}
     steps = order_moves(L, moves)
     if steps is None:
         return {"kind": "rebuild", "steps": [], "why": [f"{name}: no safe order of corner moves"],
