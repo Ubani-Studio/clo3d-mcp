@@ -773,7 +773,8 @@ def call_clo_api(
 
 @mcp.tool()
 def apply_pattern_json(json_path: str, dry_run: bool = False, allow_partial: bool = False,
-                       tolerance_mm: float = 0.5) -> dict:
+                       tolerance_mm: float = 0.5, rebuild: bool = False,
+                       state_path: str | None = None) -> dict:
     """Apply an edited pattern JSON to the open garment IN PLACE, by moving corner points.
 
     Prefer this to ImportPatternJSON for fit and grading edits: nothing is re-imported, so
@@ -784,23 +785,30 @@ def apply_pattern_json(json_path: str, dry_run: bool = False, allow_partial: boo
     Each move is checked first: the outline must never cross itself, because that makes CLO
     open a modal dialog and stop answering. Moves are reordered or split to stay safe.
 
-    Differences that corner moves cannot make (new/removed pieces, changed edge or curve-point
-    counts, curve shapes changed on their own, internal lines, re-routed seams) are listed under
-    "unsupported", and nothing is changed unless allow_partial=True. The result is checked
-    against a fresh export ("verify"). Status: ok, nothing_to_do, dry_run, unsupported,
-    partial or mismatch.
+    Pieces that corner moves cannot reach (changed curves, edge counts or internal lines) are
+    listed under "needs_rebuild". With rebuild=True each is recreated from the JSON: new outline
+    and internal lines, its seams re-sewn from the JSON, fabric/arrangement/layer/shrinkage/grain
+    carried over, elastic from the state file, old piece deleted; the rest of the garment is
+    untouched. Simulate afterwards. Graphics on a rebuilt piece are not carried over yet.
+
+    Other differences (new/removed pieces, re-routed seams on pieces that are not rebuilt) are
+    listed under "unsupported", and nothing is changed unless allow_partial=True. The result is
+    checked against a fresh export ("verify"), including seam direction. Status: ok,
+    nothing_to_do, dry_run, unsupported, partial or mismatch.
 
     Args:
         json_path: Absolute path of the edited pattern JSON.
         dry_run: Only plan; list the moves without touching CLO.
         allow_partial: Apply the corner moves even when other differences are unsupported.
         tolerance_mm: Corner positions closer than this count as unchanged.
+        rebuild: Recreate pieces whose curves, edge count or internal lines changed.
+        state_path: State file with elastic for rebuilt pieces. Default: <json stem>.state.json.
     """
     import os
     from clo3d_mcp import apply_json
     work = os.path.join(os.path.dirname(os.path.abspath(json_path)), "_apply")
     return apply_json.run(_send, json_path, work, dry_run=dry_run, allow_partial=allow_partial,
-                          tol=tolerance_mm)
+                          tol=tolerance_mm, rebuild=rebuild, state_path=state_path)
 
 
 @mcp.tool()

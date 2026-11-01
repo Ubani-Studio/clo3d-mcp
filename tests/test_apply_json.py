@@ -78,18 +78,60 @@ def test_curve_follows_corner_move():
     assert p["pieces"] == {"A": [(1, (120.0, 0.0))]} and p["unsupported"] == []
 
 
-def test_curve_reshaped_alone_is_unsupported():
+def test_curve_reshaped_alone_needs_rebuild():
     live = piece("A", SQUARE, curve={0: [(50, -20)]})
     tgt = piece("A", SQUARE, curve={0: [(50, -45)]})
     p = aj.plan(data(live), data(tgt))
-    assert any("curve differs" in u for u in p["unsupported"])
+    assert "A" in p["rebuild"] and any("curve differs" in w for w in p["rebuild"]["A"])
+    assert p["unsupported"] == []
 
 
-def test_structure_change_is_unsupported():
+def test_structure_change_needs_rebuild():
     p = aj.plan(data(piece("A", SQUARE)), data(piece("A", SQUARE, curve={0: [(50, -20)]})))
-    assert any("curve points" in u for u in p["unsupported"])
+    assert any("curve points" in w for w in p["rebuild"]["A"])
     p = aj.plan(data(piece("A", SQUARE)), data(piece("A", SQUARE + [(-20, 50)])))
-    assert any("edges in CLO" in u for u in p["unsupported"])
+    assert any("edges in CLO" in w for w in p["rebuild"]["A"])
+
+
+def test_rebuild_of_crossing_target_is_refused():
+    bow = [(0, 0), (100, 100), (100, 0), (0, 100), (-20, 50)]
+    p = aj.plan(data(piece("A", SQUARE)), data(piece("A", bow)))
+    assert any("crosses itself" in u for u in p["unsupported"])
+
+
+def test_local_span_converts_perimeter_fractions():
+    sq = piece("A", SQUARE)                      # perimeter 400, edge 1 spans 0.25..0.5
+    side = {"LengthParam": {"fStart": 0.5, "fEnd": 0.25}}
+    assert aj.local_span(sq, 1, side) == (0.0, 1.0, False)
+    side = {"LengthParam": {"fStart": 0.3, "fEnd": 0.45}}
+    lo, hi, fwd = aj.local_span(sq, 1, side)
+    assert abs(lo - 0.2) < 1e-9 and abs(hi - 0.8) < 1e-9 and fwd
+    last = {"LengthParam": {"fStart": 0.75, "fEnd": 0.0}}      # 0.0 means the end of the last edge
+    assert aj.local_span(sq, 3, last) == (0.0, 1.0, True)
+    assert aj.local_span(sq, 0, side) is None                  # runs off edge 0
+
+
+def test_create_points_codes():
+    p = piece("A", SQUARE, curve={0: [(50, -20)]})
+    pts = aj._create_points(p)
+    assert pts[0] == [0.0, 0.0, 0] and pts[1] == [50.0, -20.0, 2] and pts[2] == [100.0, 0.0, 0]
+    assert len(pts) == 5
+
+
+def test_seam_direction_errors_catch_reversed_sides():
+    a, b = piece("A", SQUARE, pid="A"), piece("B", [(200, 0), (300, 0), (300, 100), (200, 100)], pid="B")
+
+    def seam(a_start, a_end, b_start, b_end):
+        return {"Name": "S", "PairList": [{
+            "First": {"LineID": "A1", "LengthParam": {"fStart": a_start, "fEnd": a_end}},
+            "Second": {"LineID": "B3", "LengthParam": {"fStart": b_start, "fEnd": b_end}}}]}
+    # A's right edge bottom->top sewn to B's left edge bottom->top
+    want = data(a, b, seams=[seam(0.25, 0.5, 1.0, 0.75)])
+    same = data(a, b, seams=[seam(0.5, 0.25, 0.75, 1.0)])          # both sides flipped: same seam
+    twisted = data(a, b, seams=[seam(0.25, 0.5, 0.75, 1.0)])       # one side flipped: twisted
+    assert aj.seam_direction_errors(want, want) == []
+    assert aj.seam_direction_errors(same, want) == []
+    assert aj.seam_direction_errors(twisted, want) != []
 
 
 def test_added_and_missing_pieces_reported():

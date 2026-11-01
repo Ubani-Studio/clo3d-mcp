@@ -208,45 +208,115 @@ def order_moves(lines: list[Line], moves: dict[int, Point], depth: int = 0) -> l
     return steps
 
 
+
+
+def _rebuildable(target) -> list[str]:
+    """Reasons a piece cannot be rebuilt from its JSON (empty list: it can)."""
+    T = piece_lines(target)
+    if not is_simple(T):
+        return [f"{target['Name']}: the target outline crosses itself; refusing (it would hang CLO)"]
+    out = []
+    for k, ln in enumerate(T):
+        types = [t for t, _ in ln[1:-1]]
+        if any(t not in ("Polyline", "Bezier Curve") for t in types):
+            out.append(f"{target['Name']}: edge {k} has point types {types} that cannot be recreated")
+        if "Bezier Curve" in types and (len(types) != 2 or set(types) != {"Bezier Curve"}):
+            out.append(f"{target['Name']}: edge {k} mixes Bezier and other curve points")
+    return out
+
+
 def plan_piece(live, target, tol=TOL, curve_tol=CURVE_TOL) -> dict:
-    """Plan for one piece: {"steps": [(i, (x, y))], "unsupported": [reasons]}."""
+    """{"kind": "same" | "moves" | "rebuild", "steps": [(i, (x, y))], "why": [...], "unsupported": [...]}.
+    "rebuild" means corner moves cannot reach the target; the piece must be recreated."""
     name = target["Name"]
     L, T = piece_lines(live), piece_lines(target)
-    problems = []
+    why = []
     if len(L) != len(T):
-        return {"steps": [], "unsupported": [f"{name}: {len(L)} edges in CLO, {len(T)} in the JSON (rebuild the piece)"]}
-    for k, (a, b) in enumerate(zip(L, T)):
-        if len(a) != len(b):
-            problems.append(f"{name}: edge {k} has {len(a) - 2} curve points in CLO, {len(b) - 2} in the JSON")
-    if problems:
-        return {"steps": [], "unsupported": problems + [f"{name}: rebuild the piece to change its curve structure"]}
-    moves = {i: T[i][0][1] for i in range(len(T)) if math.dist(L[i][0][1], T[i][0][1]) > tol}
-    predicted = L
-    for i, xy in moves.items():
-        predicted = move_corner(predicted, i, xy)
-    for k, (p, t) in enumerate(zip(predicted, T)):
-        worst = max((math.dist(a[1], b[1]) for a, b in zip(p[1:-1], t[1:-1])), default=0.0)
-        if worst > curve_tol:
-            problems.append(f"{name}: edge {k} curve differs from what corner moves give by {worst:.1f} mm "
-                            "(curve points cannot be moved alone; rebuild the piece)")
+        why.append(f"{name}: {len(L)} edges in CLO, {len(T)} in the JSON")
+    else:
+        for k, (a, b) in enumerate(zip(L, T)):
+            if len(a) != len(b) or [t for t, _ in a[1:-1]] != [t for t, _ in b[1:-1]]:
+                why.append(f"{name}: edge {k} curve points differ in number or type")
+    moves = {}
+    if not why:
+        moves = {i: T[i][0][1] for i in range(len(T)) if math.dist(L[i][0][1], T[i][0][1]) > tol}
+        predicted = L
+        for i, xy in moves.items():
+            predicted = move_corner(predicted, i, xy)
+        for k, (p, t) in enumerate(zip(predicted, T)):
+            worst = max((math.dist(a[1], b[1]) for a, b in zip(p[1:-1], t[1:-1])), default=0.0)
+            if worst > curve_tol:
+                why.append(f"{name}: edge {k} curve differs from what corner moves give by {worst:.1f} mm")
     if internal_signature(live) != internal_signature(target):
-        problems.append(f"{name}: internal lines differ (not applied in place yet)")
-    steps = []
-    if moves:
-        if not is_simple(T):
-            problems.append(f"{name}: the target outline crosses itself; refusing (it would hang CLO)")
-        else:
-            steps = order_moves(L, moves)
-            if steps is None:
-                problems.append(f"{name}: no safe order of moves found (each tried step crossed the outline)")
-                steps = []
-    return {"steps": steps, "unsupported": problems}
+        why.append(f"{name}: internal lines differ")
+    if why:
+        return {"kind": "rebuild", "steps": [], "why": why, "unsupported": _rebuildable(target)}
+    if not moves:
+        return {"kind": "same", "steps": [], "why": [], "unsupported": []}
+    if not is_simple(T):
+        return {"kind": "moves", "steps": [], "why": [],
+                "unsupported": [f"{name}: the target outline crosses itself; refusing (it would hang CLO)"]}
+    steps = order_moves(L, moves)
+    if steps is None:
+        return {"kind": "rebuild", "steps": [], "why": [f"{name}: no safe order of corner moves"],
+                "unsupported": _rebuildable(target)}
+    return {"kind": "moves", "steps": steps, "why": [], "unsupported": []}
+
+
+def _line_index(data):
+    """LineID -> (piece name, "edge" | "internal", index)."""
+    where = {}
+    for p in data.get("PatternList", []):
+        for k, l in enumerate(p["ShapeInfo"]["LineList"]):
+            where[l["ID"]] = (p["Name"], "edge", k)
+        for s in p.get("InternalLineList", []):
+            for k, l in enumerate(s.get("LineList", [])):
+                where[l["ID"]] = (p["Name"], "internal", k)
+    return where
+
+
+def seams_touching(data, names) -> list:
+    """Seam pairs with at least one side on a piece in `names`, as
+    [{"group": name, "fold": FoldData, "sides": [(piece, kind, line, side dict), (…)]}]."""
+    where = _line_index(data)
+    out = []
+    for g in data.get("SeamLinePairGroupList", []):
+        for pr in g["PairList"]:
+            sides = [where.get(pr[s]["LineID"], ("?", "?", -1)) + (pr[s],) for s in ("First", "Second")]
+            if any(sd[0] in names for sd in sides):
+                out.append({"group": g.get("Name"), "fold": g.get("FoldData"), "sides": sides})
+    return out
+
+
+def local_span(piece, line_idx, side, eps=1e-4):
+    """A seam side's LengthParam (fractions of the whole perimeter) as (lo, hi, forward)
+    along its own line, or None if it runs off the line."""
+    lens = [_polylen(sample(ln)) for ln in piece_lines(piece)]
+    per = sum(lens) or 1.0
+    s0 = sum(lens[:line_idx]) / per
+    s1 = s0 + lens[line_idx] / per
+    vals = []
+    for v in (side["LengthParam"]["fStart"], side["LengthParam"]["fEnd"]):
+        if v < s0 - eps and abs(v) < eps and abs(s1 - 1.0) < eps:
+            v = 1.0                                   # 0 and 1 are the same point on the perimeter
+        if v > s1 + eps and abs(v - 1.0) < eps and abs(s0) < eps:
+            v = 0.0
+        if not (s0 - eps <= v <= s1 + eps):
+            return None
+        vals.append(min(1.0, max(0.0, (v - s0) / max(s1 - s0, 1e-12))))
+    a, b = vals
+    return (min(a, b), max(a, b), b >= a)
+
+
+def _polylen(pts):
+    return sum(math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
 
 
 def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
+    """{"pieces": {name: steps}, "rebuild": {name: [why]}, "unsupported": [...]}."""
     live = {p["Name"]: p for p in live_data.get("PatternList", [])}
     target = {p["Name"]: p for p in target_data.get("PatternList", [])}
-    out = {"pieces": {}, "unsupported": []}
+    out = {"pieces": {}, "rebuild": {}, "unsupported": []}
     for which, data in (("CLO", live_data), ("JSON", target_data)):
         names = [p["Name"] for p in data.get("PatternList", [])]
         dup = sorted({n for n in names if names.count(n) > 1})
@@ -256,26 +326,97 @@ def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
         out["unsupported"].append(f"{n}: new piece in the JSON (not created in place yet)")
     for n in sorted(set(live) - set(target)):
         out["unsupported"].append(f"{n}: piece in CLO is missing from the JSON (not deleted in place)")
-    if seam_topology(live_data) != seam_topology(target_data):
-        out["unsupported"].append("seams are sewn between different edges than in CLO (not re-sewn in place yet)")
     for n in sorted(set(live) & set(target)):
         pp = plan_piece(live[n], target[n], tol, curve_tol)
-        if pp["steps"]:
+        if pp["kind"] == "moves" and pp["steps"]:
             out["pieces"][n] = pp["steps"]
+        elif pp["kind"] == "rebuild":
+            out["rebuild"][n] = pp["why"]
         out["unsupported"].extend(pp["unsupported"])
+    # Seams: those on rebuilt pieces are re-sewn from the JSON; every other seam must match already.
+    rb = set(out["rebuild"])
+    keep = lambda topo: [s for s in topo if not any(side[0] in rb for side in s)]
+    if keep(seam_topology(live_data)) != keep(seam_topology(target_data)):
+        out["unsupported"].append("seams are sewn between different edges than in CLO (only seams on rebuilt pieces are re-sewn)")
+    for s in seams_touching(target_data, rb):
+        for name, kind, li, side in s["sides"]:
+            if kind != "edge":
+                out["unsupported"].append(f"{name}: a seam on internal line {li} touches rebuilt piece(s); not re-sewn yet")
+            elif name in target and local_span(target[name], li, side) is None:
+                out["unsupported"].append(f"{name}: seam {s['group']} runs past the end of edge {li}; cannot re-sew")
     return out
+
+
+def _point_at(piece, kind, idx, f):
+    """Point at perimeter fraction f of a piece's outline (kind "edge") or of the internal
+    shape that contains line idx (kind "internal"; returns None, not checked)."""
+    if kind != "edge":
+        return None
+    dense = []
+    for ln in piece_lines(piece):
+        pts = sample(ln)
+        dense.extend(pts if not dense else pts[1:])
+    total = _polylen(dense) or 1.0
+    want, acc = (f % 1.0) * total, 0.0
+    for i in range(len(dense) - 1):
+        seg = math.dist(dense[i], dense[i + 1])
+        if acc + seg >= want:
+            w = (want - acc) / seg if seg else 0.0
+            return (dense[i][0] + w * (dense[i + 1][0] - dense[i][0]), dense[i][1] + w * (dense[i + 1][1] - dense[i][1]))
+        acc += seg
+    return dense[-1]
+
+
+def seam_direction_errors(after_data, target_data, tol=3.0) -> list[str]:
+    """Seams whose two sides run against each other differently than in the JSON (would twist)."""
+    def pairs(data):
+        pieces = {p["Name"]: p for p in data.get("PatternList", [])}
+        out = {}
+        for s in seams_touching(data, set(pieces)):
+            key = tuple(sorted((n, k, i) for n, k, i, _ in s["sides"]))
+            ends = []
+            for n, k, i, side in s["sides"]:
+                a = _point_at(pieces[n], k, i, side["LengthParam"]["fStart"])
+                b = _point_at(pieces[n], k, i, side["LengthParam"]["fEnd"])
+                ends.append(((n, k, i), a, b))
+            ends.sort(key=lambda e: e[0])
+            out.setdefault(key, []).append(ends)
+        return out
+    bad = []
+    pa, pt = pairs(after_data), pairs(target_data)
+    for key, tl in pt.items():
+        for want in tl:
+            if any(None in (e[1], e[2]) for e in want):
+                continue
+            ok = False
+            for got in pa.get(key, []):
+                if any(None in (e[1], e[2]) for e in got):
+                    continue
+                same = all(math.dist(g[1], w[1]) < tol and math.dist(g[2], w[2]) < tol for g, w in zip(got, want))
+                flipped = all(math.dist(g[1], w[2]) < tol and math.dist(g[2], w[1]) < tol for g, w in zip(got, want))
+                if same or flipped:
+                    ok = True
+                    break
+            if not ok:
+                bad.append(f"seam {key}: sewn in a different direction or position than in the JSON")
+    return bad
 
 
 # ------------------------------------------------------------------ running against CLO
 def verify(after_data, target_data, tol=1.0, curve_tol=CURVE_TOL) -> list[str]:
-    """Differences between the garment after applying and the target, outline points only."""
+    """Differences between the garment after applying and the target: outlines and seam layout."""
     after = {p["Name"]: p for p in after_data.get("PatternList", [])}
     bad = []
     for t in target_data.get("PatternList", []):
         a = after.get(t["Name"])
         if a is None:
+            bad.append(f"{t['Name']}: missing after applying")
             continue
-        for k, (la, lt) in enumerate(zip(piece_lines(a), piece_lines(t))):
+        la_all, lt_all = piece_lines(a), piece_lines(t)
+        if len(la_all) != len(lt_all):
+            bad.append(f"{t['Name']}: {len(la_all)} edges, wanted {len(lt_all)}")
+            continue
+        for k, (la, lt) in enumerate(zip(la_all, lt_all)):
             if math.dist(la[0][1], lt[0][1]) > tol:
                 bad.append(f"{t['Name']}: corner {k} at {tuple(round(v, 1) for v in la[0][1])}, "
                            f"wanted {tuple(round(v, 1) for v in lt[0][1])}")
@@ -283,43 +424,165 @@ def verify(after_data, target_data, tol=1.0, curve_tol=CURVE_TOL) -> list[str]:
                 worst = max((math.dist(p[1], q[1]) for p, q in zip(la[1:-1], lt[1:-1])), default=0.0)
                 if worst > curve_tol:
                     bad.append(f"{t['Name']}: edge {k} curve off by {worst:.1f} mm")
+            else:
+                bad.append(f"{t['Name']}: edge {k} has {len(la) - 2} curve points, wanted {len(lt) - 2}")
+    if sorted(map(str, seam_topology(after_data))) != sorted(map(str, seam_topology(target_data))):
+        bad.append("seam layout differs from the JSON (which edges are sewn to which)")
+    bad.extend(seam_direction_errors(after_data, target_data))
     return bad
 
 
+def _capture(api, send, idx) -> dict:
+    """Per-piece settings that a rebuild must carry over (all readable through the API)."""
+    cap = {}
+    for key, fn, mod in (("fabric", "GetFabricIndexForPattern", "fabric_api"),
+                         ("arrangement", "GetArrangementOfPattern", "pattern_api"),
+                         ("layer", "GetPatternLayer", "pattern_api"),
+                         ("shrinkage", "GetShrinkagePercentage", "pattern_api"),
+                         ("grain", "GetPatternPieceGrainDirection", "pattern_api"),
+                         ("particle", "GetParticleDistanceOfPattern", "pattern_api")):
+        try:
+            cap[key] = api(fn, idx, module=mod)
+        except Exception as e:                      # keep going; report what was not carried
+            cap[key] = None
+            cap.setdefault("_errors", []).append(f"{key}: {e}")
+    return cap
+
+
+def _restore(api, send, idx, cap, elastic, lines_ids, warnings, name):
+    def tryset(label, fn, *a, module="pattern_api"):
+        try:
+            api(fn, *a, module=module)
+        except Exception as e:
+            warnings.append(f"{name}: could not restore {label}: {e}")
+    if isinstance(cap.get("fabric"), int) and cap["fabric"] >= 0:
+        tryset("fabric", "AssignFabricToPattern", cap["fabric"], idx, 3, module="fabric_api")
+    arr = cap.get("arrangement") or {}
+    if arr.get("ArrangementName"):
+        try:
+            rows = api("GetArrangementList")
+            rows = json.loads(rows) if isinstance(rows, str) else rows
+            points = {r["ArrangementName"]: int(r["ArrangementIndex"]) for r in rows}
+        except Exception:
+            points = {}
+        if arr["ArrangementName"] in points:
+            tryset("arrangement", "SetArrangement", idx, points[arr["ArrangementName"]])
+            tryset("arrangement offsets", "SetArrangementPosition", idx, round(float(arr["ArrangementOffsetX"])),
+                   round(float(arr["ArrangementOffsetY"])), round(float(arr["ArrangementOffsetZ"])))
+            tryset("orientation", "SetArrangementOrientation", idx, round(float(arr["ArrangementOrientation"])))
+            if arr.get("ArrangementType"):
+                tryset("arrangement style", "SetArrangementShapeStyle", idx, arr["ArrangementType"])
+        else:
+            warnings.append(f"{name}: arrangement point {arr['ArrangementName']!r} unavailable (no avatar?)")
+    if cap.get("layer"):
+        tryset("layer", "SetPatternLayer", idx, int(cap["layer"]))
+    shr = cap.get("shrinkage") or {}
+    if shr and (float(shr.get("Width", 100)) != 100 or float(shr.get("Height", 100)) != 100):
+        tryset("shrinkage", "SetWidthShrinkagePercentage", idx, float(shr["Width"]))
+        tryset("shrinkage", "SetHeightShrinkagePercentage", idx, float(shr["Height"]))
+    if cap.get("grain"):
+        tryset("grain", "SetPatternPieceGrainDirection", idx, float(cap["grain"]))
+    if cap.get("particle"):
+        tryset("particle distance", "SetParticleDistanceOfPattern", idx, float(cap["particle"]))
+    for e in elastic:
+        li = lines_ids.index(e["line_id"]) if "line_id" in e and e["line_id"] in lines_ids else e.get("line")
+        if li is None:
+            warnings.append(f"{name}: elastic line {e.get('line_id')} not found")
+            continue
+        tryset("elastic", "SetPatternPieceElastic", idx, int(li), True)
+        tryset("elastic length", "SetPatternPieceElasticTotalLength", idx, int(li), float(e["length"]))
+        if e.get("strength") is not None:
+            tryset("elastic strength", "SetPatternPieceElasticStrength", idx, int(li), float(e["strength"]))
+
+
+def _create_points(target) -> list:
+    """Outline as CreatePatternWithPoints input: corners 0, spline points 2, Bezier controls 3."""
+    code = {"Polyline": 2, "Bezier Curve": 3}
+    pts = []
+    for ln in piece_lines(target):
+        pts.append([ln[0][1][0], ln[0][1][1], 0])
+        pts.extend([p[0], p[1], code[t]] for t, p in ln[1:-1])
+    return pts
+
+
+def _internal_shapes(target) -> list:
+    """Real internal shapes as (points for CreateInternalShapeWithPoints, closed)."""
+    code = {"Polyline": 2, "Bezier Curve": 3}
+    out = []
+    for s in target.get("InternalLineList", []):
+        if _is_outline_copy(target, s) or s.get("ShapeType") == 2:
+            continue
+        pts = []
+        lines = s.get("LineList", [])
+        for k, l in enumerate(lines):
+            q = l["PointList"]
+            pts.append([q[0]["Position"]["x"], q[0]["Position"]["y"], 0])
+            pts.extend([p["Position"]["x"], p["Position"]["y"], code.get(p["PointType"], 2)] for p in q[1:-1])
+            if k == len(lines) - 1 and not s.get("IsClosed"):
+                pts.append([q[-1]["Position"]["x"], q[-1]["Position"]["y"], 0])
+        out.append((pts, bool(s.get("IsClosed"))))
+    return out
+
+
 def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partial: bool = False,
-        tol: float = TOL) -> dict:
-    """send(command, params) talks to the CLO plug-in. Returns a report dict with a status of
-    "ok", "nothing_to_do", "dry_run", "unsupported" (nothing changed), "partial" or "mismatch"."""
-    def api(f, *a):
-        return send("call_api", {"module": "pattern_api", "function": f, "args": list(a)})["result"]
+        tol: float = TOL, rebuild: bool = False, state_path: str | None = None) -> dict:
+    """send(command, params) talks to the CLO plug-in. Returns a report whose status is "ok",
+    "nothing_to_do", "dry_run", "unsupported" (nothing changed), "partial" or "mismatch".
+
+    rebuild=True recreates pieces that corner moves cannot reach (changed curves, edge counts or
+    internal lines): new outline and internal lines from the JSON, its seams re-sewn from the JSON,
+    settings carried over (fabric, arrangement, layer, shrinkage, grain, particle distance, and
+    elastic from the state file), then the old piece deleted. Graphics on a rebuilt piece and fold
+    angles of its internal lines are not carried over (reported). Simulate afterwards."""
+    def api(f, *a, module="pattern_api"):
+        return send("call_api", {"module": module, "function": f, "args": list(a)})["result"]
+
+    def api_t(f, *a):
+        return send("call_api", {"module": "pattern_api", "function": f, "args": list(a),
+                                 "inner_lists_as_tuples": True})["result"]
+
+    def export(path):
+        if os.path.exists(path):
+            os.remove(path)
+        api("ExportPatternJSON", path)
+        return json.load(open(path))
 
     os.makedirs(work_dir, exist_ok=True)
     target = json.load(open(json_path))
+    if state_path is None:
+        guess = os.path.splitext(json_path)[0] + ".state.json"
+        state_path = guess if os.path.exists(guess) else None
+    state = json.load(open(state_path)) if state_path else {}
     before_path = os.path.join(work_dir, "apply_live_before.json")
-    if os.path.exists(before_path):
-        os.remove(before_path)
-    api("ExportPatternJSON", before_path)
-    live = json.load(open(before_path))
+    live = export(before_path)
     p = plan(live, target, tol)
     report = {"json": json_path, "planned_moves": {n: len(s) for n, s in p["pieces"].items()},
-              "unsupported": p["unsupported"], "live_before": before_path}
+              "needs_rebuild": p["rebuild"], "unsupported": list(p["unsupported"]),
+              "live_before": before_path, "warnings": []}
+    if p["rebuild"] and not rebuild:
+        report["unsupported"].append("pieces need rebuilding (pass rebuild=True): " + ", ".join(sorted(p["rebuild"])))
     if dry_run:
         report["steps"] = {n: [(i, [round(v, 2) for v in xy]) for i, xy in s] for n, s in p["pieces"].items()}
         report["status"] = "dry_run"
         return report
-    if p["unsupported"] and not allow_partial:
+    if report["unsupported"] and not allow_partial:
         report["status"] = "unsupported"
-        report["message"] = ("Nothing was changed. These differences cannot be applied in place; use "
-                             "reimport_pattern, or pass allow_partial=True to apply only the corner moves.")
+        report["message"] = ("Nothing was changed. Fix or accept the differences listed under unsupported, "
+                             "use reimport_pattern, or pass allow_partial=True to apply what is supported.")
         return report
-    if not p["pieces"]:
+    todo_rebuild = sorted(p["rebuild"]) if rebuild else []
+    if not p["pieces"] and not todo_rebuild:
         report["status"] = "nothing_to_do"
         return report
 
-    index = {}
-    for i, n in enumerate(q["name"] for q in send("get_pattern_list", {})["patterns"]):
-        index.setdefault(n, i)
-    seams_before = len(live.get("SeamLinePairGroupList", []))
+    def index_of():
+        idx = {}
+        for i, n in enumerate(q["name"] for q in send("get_pattern_list", {})["patterns"]):
+            idx.setdefault(n, i)
+        return idx
+
+    # 1. corner moves
+    index = index_of()
     done = {}
     for name, steps in p["pieces"].items():
         for i, xy in steps:
@@ -327,18 +590,85 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
         done[name] = len(steps)
     report["moved"] = done
 
-    after_path = os.path.join(work_dir, "apply_live_after.json")
-    if os.path.exists(after_path):
-        os.remove(after_path)
-    api("ExportPatternJSON", after_path)
-    after = json.load(open(after_path))
-    report["live_after"] = after_path
+    # 2. rebuilds: create every new piece first, so seams between two rebuilt pieces can be sewn
+    tmap = {t["Name"]: t for t in target["PatternList"]}
+    new_idx, captured = {}, {}
+    for name in todo_rebuild:
+        index = index_of()
+        captured[name] = _capture(api, send, index[name])
+        if captured[name].get("_errors"):
+            report["warnings"].extend(f"{name}: could not read {e}" for e in captured[name]["_errors"])
+        try:
+            n_before = api("GetPatternCount")
+            api_t("CreatePatternWithPoints", _create_points(tmap[name]))
+            new_idx[name] = n_before                   # new pieces are appended
+            for pts, closed in _internal_shapes(tmap[name]):
+                api_t("CreateInternalShapeWithPoints", new_idx[name], pts, closed)
+            for s in tmap[name].get("InternalLineList", []):
+                f = (s.get("FoldData") or {}).get("iAngle")
+                if f not in (None, 180) and not _is_outline_copy(tmap[name], s):
+                    report["warnings"].append(f"{name}: internal line fold angle {f} not set (no API)")
+        except Exception as e:
+            report["warnings"].append(f"{name}: creating the new piece failed: {e}")
+            new_idx.pop(name, None)
+    try:
+        styles = api("GetGraphicStyleCount", module="utility_api") or 0
+        for st in range(int(styles)):
+            on = api("GetGraphicStylePatternPieceIndices", st, module="utility_api") or []
+            names = [q["name"] for q in send("get_pattern_list", {})["patterns"]]
+            for pi in on:
+                if 0 <= pi < len(names) and names[pi] in new_idx:
+                    report["warnings"].append(f"{names[pi]}: graphic style {st} on it is not carried over")
+    except Exception:
+        pass
+
+    # 3. sew the rebuilt pieces' seams from the JSON (the old piece still exists, so indices hold)
+    index = index_of()
+    sewn, failed = 0, []
+    for s in seams_touching(target, set(new_idx)):
+        args = []
+        for name, kind, li, side in s["sides"]:
+            span = local_span(tmap[name], li, side)
+            pidx = new_idx.get(name, index.get(name))
+            args.append((pidx, li, span))
+        if any(a[2] is None or a[0] is None for a in args):
+            failed.append(s["group"])
+            continue
+        (pa, la, (a0, a1, da)), (pb, lb, (b0, b1, db)) = args
+        try:
+            api("AddSeamlinePairGroupPartial", pa, la, float(a0), float(a1), bool(da),
+                pb, lb, float(b0), float(b1), bool(db))
+            sewn += 1
+        except Exception as e:
+            failed.append(f"{s['group']}: {e}")
+    report["resewn"] = sewn
+    if failed:
+        report["warnings"].append(f"seams not re-sewn: {failed}")
+
+    # 4. delete the old pieces (highest index first), rename and restore the new ones
+    index = index_of()
+    for name in sorted(new_idx, key=lambda n: -index[n]):
+        api("DeletePatternPiece", index[name])
+    names_now = [q["name"] for q in send("get_pattern_list", {})["patterns"]]
+    # the new pieces are the last len(new_idx) pieces, in creation order
+    created = [n for n in todo_rebuild if n in new_idx]
+    first_new = len(names_now) - len(created)
+    for k, name in enumerate(created):
+        idx = first_new + k
+        api("SetPatternPieceName", idx, name)
+        ids = [l["ID"] for l in tmap[name]["ShapeInfo"]["LineList"]]
+        elastic = state.get("pieces", {}).get(name, {}).get("elastic", [])
+        _restore(api, send, idx, captured[name], elastic, ids, report["warnings"], name)
+    report["rebuilt"] = created
+    if created:
+        report["warnings"].append("Rebuilt pieces start from their arrangement point: simulate to drape them.")
+
+    # 5. verify
+    after = export(os.path.join(work_dir, "apply_live_after.json"))
+    report["live_after"] = os.path.join(work_dir, "apply_live_after.json")
     report["verify"] = verify(after, target)
-    seams_after = len(after.get("SeamLinePairGroupList", []))
-    if seams_after != seams_before:
-        report["verify"].append(f"seam groups changed: {seams_before} -> {seams_after}")
     if report["verify"]:
         report["status"] = "mismatch"
     else:
-        report["status"] = "partial" if p["unsupported"] else "ok"
+        report["status"] = "partial" if (report["unsupported"] or failed) else "ok"
     return report
