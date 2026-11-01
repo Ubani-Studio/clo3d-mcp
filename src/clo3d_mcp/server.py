@@ -772,6 +772,68 @@ def call_clo_api(
 
 
 @mcp.tool()
+def apply_pattern_json(json_path: str, dry_run: bool = False, allow_partial: bool = False,
+                       tolerance_mm: float = 0.5) -> dict:
+    """Apply an edited pattern JSON to the open garment IN PLACE, by moving corner points.
+
+    Prefer this to ImportPatternJSON for fit and grading edits: nothing is re-imported, so
+    fabrics, arrangement, elastic, graphics and the drape all stay. Seams stay attached and
+    follow their edges. Pieces are matched by name; the JSON should start from a fresh
+    ExportPatternJSON of the open garment.
+
+    Each move is checked first: the outline must never cross itself, because that makes CLO
+    open a modal dialog and stop answering. Moves are reordered or split to stay safe.
+
+    Differences that corner moves cannot make (new/removed pieces, changed edge or curve-point
+    counts, curve shapes changed on their own, internal lines, re-routed seams) are listed under
+    "unsupported", and nothing is changed unless allow_partial=True. The result is checked
+    against a fresh export ("verify"). Status: ok, nothing_to_do, dry_run, unsupported,
+    partial or mismatch.
+
+    Args:
+        json_path: Absolute path of the edited pattern JSON.
+        dry_run: Only plan; list the moves without touching CLO.
+        allow_partial: Apply the corner moves even when other differences are unsupported.
+        tolerance_mm: Corner positions closer than this count as unchanged.
+    """
+    import os
+    from clo3d_mcp import apply_json
+    work = os.path.join(os.path.dirname(os.path.abspath(json_path)), "_apply")
+    return apply_json.run(_send, json_path, work, dry_run=dry_run, allow_partial=allow_partial,
+                          tol=tolerance_mm)
+
+
+@mcp.tool()
+def reimport_pattern(json_path: str, state_path: str | None = None, label: str = "change",
+                     base_json: str | None = None, force: bool = False, drape: bool = True,
+                     save_as: str | None = None) -> dict:
+    """Import a pattern JSON (replacing the garment) without losing fabrics, arrangement,
+    layers, shrinkage, elastic or the drape setup. Use instead of pattern_api.ImportPatternJSON,
+    and only when apply_pattern_json reports the change cannot be made in place.
+
+    Stops (status "blocked") if the garment in CLO differs from the JSON last imported in the
+    same folder, so edits made in CLO are not overwritten; fold them into the new JSON or ask
+    the user before passing force=True. Backs up the project as _backup_before_<label>.zprj.
+    The state file (default <json stem>.state.json) holds what CLO cannot read back: segment
+    elastic, default fabrics, the drape plan, and keys forced per piece. Values read from CLO
+    win over the state file unless the piece lists the key under "force". Status: ok,
+    partial (see errors), blocked or error. Graphics and zippers are not restored.
+
+    Args:
+        json_path: Absolute path of the pattern JSON (hidden outline copies are stripped here).
+        state_path: Absolute path of the state file. Default: <json stem>.state.json.
+        label: Short name of the change, used in the backup file name.
+        base_json: JSON the edit started from. Default: the last JSON imported in this folder.
+        force: Import even if the garment in CLO differs from base_json.
+        drape: Freeze the state file's pieces, simulate, unfreeze, simulate.
+        save_as: Absolute .zprj path to save to when done.
+    """
+    from clo3d_mcp import reimport
+    return reimport.run(_send, json_path, state_path=state_path, label=label, base_json=base_json,
+                        force=force, drape=drape, save_as=save_as)
+
+
+@mcp.tool()
 def reload_plugin() -> dict:
     """Reload plugin/clo3d_mcp_plugin.py inside CLO3D to pick up edits without restarting CLO3D.
 

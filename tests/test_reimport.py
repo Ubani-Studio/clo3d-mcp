@@ -1,0 +1,59 @@
+"""reimport: edit check blocks over-writing CLO edits; hidden outline copies are stripped (no CLO needed)."""
+
+import json
+
+from clo3d_mcp import reimport
+
+
+def piece(name, w, h, extra_internal=()):
+    pts = [(0, 0), (w, 0), (w, h), (0, h)]
+    lines = [{"ID": f"{name}{k}", "PointList": [
+        {"PointType": "Straight", "Position": {"x": float(a[0]), "y": float(a[1])}},
+        {"PointType": "Straight", "Position": {"x": float(b[0]), "y": float(b[1])}}]}
+        for k, (a, b) in enumerate(zip(pts, pts[1:] + pts[:1]))]
+    copy = {"ID": f"{name}copy", "ShapeType": 2, "IsClosed": True,
+            "LineList": [dict(l, ID=l["ID"] + "c") for l in lines]}
+    return {"Name": name, "ID": name, "ShapeInfo": {"LineList": lines},
+            "InternalLineList": [copy, *extra_internal]}
+
+
+def test_strip_hidden_lines_keeps_real_and_referenced(tmp_path):
+    dart = {"ID": "dart", "ShapeType": 1, "IsClosed": True, "LineList": []}
+    d = {"PatternList": [piece("A", 100, 200, [dart])], "SeamLinePairGroupList": []}
+    src, dst = tmp_path / "a.json", tmp_path / "b.json"
+    src.write_text(json.dumps(d))
+    assert reimport.strip_hidden_lines(str(src), str(dst)) == 1
+    out = json.loads(dst.read_text())
+    assert [s["ID"] for s in out["PatternList"][0]["InternalLineList"]] == ["dart"]
+
+
+def test_blocks_when_clo_was_edited(tmp_path):
+    base = {"PatternList": [piece("A", 100, 200)], "SeamLinePairGroupList": []}
+    live = {"PatternList": [piece("A", 100, 260)], "SeamLinePairGroupList": []}   # user lengthened it
+    (tmp_path / "base.json").write_text(json.dumps(base))
+    (tmp_path / "new.json").write_text(json.dumps(base))
+    sent = []
+
+    def send(cmd, params=None):
+        sent.append((cmd, params))
+        if params and params.get("function") == "ExportPatternJSON":
+            open(params["args"][0], "w").write(json.dumps(live))
+            return {"result": True}
+        return {"result": None}
+
+    r = reimport.run(send, str(tmp_path / "new.json"), base_json=str(tmp_path / "base.json"))
+    assert r["status"] == "blocked"
+    assert any("edge 1 was 200 mm, now 260 mm" in d for d in r["edit_check"]["differences"])
+    assert not any(p and p.get("function") == "ImportPatternJSON" for _, p in sent)
+
+
+def test_blocks_without_any_record(tmp_path):
+    live = {"PatternList": [piece("A", 100, 200)], "SeamLinePairGroupList": []}
+    (tmp_path / "new.json").write_text(json.dumps(live))
+
+    def send(cmd, params=None):
+        if params and params.get("function") == "ExportPatternJSON":
+            open(params["args"][0], "w").write(json.dumps(live))
+        return {"result": True}
+    r = reimport.run(send, str(tmp_path / "new.json"))
+    assert r["status"] == "blocked"
