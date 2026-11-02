@@ -289,11 +289,17 @@ def seams_touching(data, names) -> list:
     return out
 
 
-def local_span(piece, line_idx, side, eps=1e-4):
+SPAN_TOL_MM = 3.0      # seam ends may sit this far past their edge's ends: spline lengths sampled
+                       # here differ slightly from CLO's own (0.0001 of the perimeter seen on CLO exports)
+
+
+def local_span(piece, line_idx, side, eps=None):
     """A seam side's LengthParam (fractions of the whole perimeter) as (lo, hi, forward)
-    along its own line, or None if it runs off the line."""
+    along its own line, or None if it runs off the line (by more than SPAN_TOL_MM)."""
     lens = [_polylen(sample(ln)) for ln in piece_lines(piece)]
     per = sum(lens) or 1.0
+    if eps is None:
+        eps = SPAN_TOL_MM / per
     s0 = sum(lens[:line_idx]) / per
     s1 = s0 + lens[line_idx] / per
     vals = []
@@ -324,6 +330,40 @@ def linked_pairs(data) -> list[tuple[str, str]]:
     return sorted(pairs)
 
 
+def mirror_axis(a, b, tol=0.5):
+    """x of the vertical axis that mirrors piece a onto piece b edge for edge (edge i of b is the
+    mirror of edge i of a, same point order and types, as SymmetryPatternPiece makes it), or None."""
+    la, lb = piece_lines(a), piece_lines(b)
+    if not la or len(la) != len(lb):
+        return None
+    c = (la[0][0][1][0] + lb[0][0][1][0]) / 2
+    for ea, eb in zip(la, lb):
+        if len(ea) != len(eb):
+            return None
+        for (ta, (xa, ya)), (tb, (xb, yb)) in zip(ea, eb):
+            if ta != tb or abs(xb - (2 * c - xa)) > tol or abs(yb - ya) > tol:
+                return None
+    return c
+
+
+def mirror_rebuilds(live_data, target_data, rebuild) -> dict:
+    """{partner: leader} for mirror-linked pairs touched by a rebuild that can be rebuilt as a linked
+    pair: the leader from the JSON, the partner as CLO's linked mirror copy of it. The leader is the
+    side that needs rebuilding (the first by name when both do). When both need it, the partner's JSON
+    outline must be the mirror of the leader's; otherwise they are rebuilt separately, unlinked."""
+    target = {p["Name"]: p for p in target_data.get("PatternList", [])}
+    out = {}
+    for a, b in linked_pairs(live_data):
+        ra, rb = a in rebuild, b in rebuild
+        if not (ra or rb) or a not in target or b not in target:
+            continue
+        lead, part = (a, b) if ra else (b, a)
+        if ra and rb and mirror_axis(target[lead], target[part]) is None:
+            continue
+        out[part] = lead
+    return out
+
+
 def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
     """{"pieces": {name: steps}, "rebuild": {name: [why]}, "unsupported": [...],
     "follows": {partner: leader}, "mirror_only": [partners whose JSON target is ignored]}.
@@ -347,9 +387,22 @@ def plan(live_data, target_data, tol=TOL, curve_tol=CURVE_TOL) -> dict:
         elif pp["kind"] == "rebuild":
             out["rebuild"][n] = pp["why"]
         out["unsupported"].extend(pp["unsupported"])
+    out["mirror_rebuild"] = mirror_rebuilds(live_data, target_data, out["rebuild"])
     for a, b in linked_pairs(live_data):
         if a in out["rebuild"] or b in out["rebuild"]:
-            out["notes"].append(f"{a}/{b} are mirror-linked; a rebuilt piece loses its link")
+            part = a if a in out["mirror_rebuild"] else b if b in out["mirror_rebuild"] else None
+            if part is None:
+                out["notes"].append(f"{a}/{b} are mirror-linked but their JSON outlines are not mirror "
+                                    f"images: rebuilt separately, the link is lost")
+                continue
+            lead = out["mirror_rebuild"][part]
+            out["rebuild"].setdefault(part, [f"{part}: rebuilt as the linked mirror of {lead}"])
+            if part in out["pieces"]:
+                del out["pieces"][part]
+            if lead in out["rebuild"] and mirror_axis(target[lead], target[part]) is None:
+                out["mirror_only"].append(part)
+                out["notes"].append(f"{part} is mirror-linked to {lead}: it is rebuilt as {lead}'s mirror; "
+                                    f"its outline in the JSON is not applied")
             continue
         ma, mb = a in out["pieces"], b in out["pieces"]
         if ma and mb:
@@ -639,16 +692,48 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
 
     # 2. rebuilds: create every new piece first, so seams between two rebuilt pieces can be sewn
     tmap = {t["Name"]: t for t in target["PatternList"]}
-    new_idx, captured = {}, {}
+    lmap = {q["Name"]: q for q in live["PatternList"]}
+    partners = {k: v for k, v in p["mirror_rebuild"].items() if k in todo_rebuild} if rebuild else {}
+    # leaders first: a partner is made from its rebuilt leader
+    todo_rebuild = [n for n in todo_rebuild if n not in partners] + [n for n in todo_rebuild if n in partners]
+    new_idx, captured, order = {}, {}, []
     for name in todo_rebuild:
         index = index_of()
         captured[name] = _capture(api, send, index[name])
         if captured[name].get("_errors"):
             report["warnings"].extend(f"{name}: could not read {e}" for e in captured[name]["_errors"])
+        if name in partners:
+            lead = partners[name]
+            if lead not in new_idx:
+                report["warnings"].append(f"{name}: its leader {lead} was not rebuilt; {name} left as it was")
+                continue
+            try:
+                n_before = api("GetPatternCount")
+                api("SymmetryPatternPiece", new_idx[lead], True)
+                new_idx[name] = n_before
+                order.append(name)
+                # place it where the JSON has it, or where it was if it only mirrors its leader
+                want = (tmap if name not in p["mirror_only"] else lmap)[name]
+                want0 = piece_lines(want)[0][0][1]
+                # CLO mirrors the copy about an axis of its own choosing: read its corner 0 back
+                # (exported pieces are in index order) and move the whole piece into place
+                pieces_now = export(os.path.join(work_dir, "apply_mirror_probe.json"))["PatternList"]
+                copy = pieces_now[new_idx[name]]
+                if len(piece_lines(copy)) != len(piece_lines(tmap[lead])):
+                    raise RuntimeError("the mirror copy has a different edge count than its leader")
+                c0 = piece_lines(copy)[0][0][1]
+                api("SetPatternPieceMove", new_idx[name], float(want0[0] - c0[0]), float(want0[1] - c0[1]))
+            except Exception as e:
+                report["warnings"].append(f"{name}: making the linked mirror of {lead} failed: {e}")
+                new_idx.pop(name, None)
+                if name in order:
+                    order.remove(name)
+            continue
         try:
             n_before = api("GetPatternCount")
             api_t("CreatePatternWithPoints", _create_points(tmap[name]))
             new_idx[name] = n_before                   # new pieces are appended
+            order.append(name)
             for pts, closed in _internal_shapes(tmap[name]):
                 api_t("CreateInternalShapeWithPoints", new_idx[name], pts, closed)
             for s in tmap[name].get("InternalLineList", []):
@@ -658,6 +743,8 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
         except Exception as e:
             report["warnings"].append(f"{name}: creating the new piece failed: {e}")
             new_idx.pop(name, None)
+            if name in order:
+                order.remove(name)
     try:
         styles = api("GetGraphicStyleCount", module="utility_api") or 0
         for st in range(int(styles)):
@@ -698,7 +785,7 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
         api("DeletePatternPiece", index[name])
     names_now = [q["name"] for q in send("get_pattern_list", {})["patterns"]]
     # the new pieces are the last len(new_idx) pieces, in creation order
-    created = [n for n in todo_rebuild if n in new_idx]
+    created = [n for n in order if n in new_idx]
     first_new = len(names_now) - len(created)
     for k, name in enumerate(created):
         idx = first_new + k

@@ -205,3 +205,46 @@ def test_linked_pair_moves_one_side_only():
     one = data(piece("R", [(0, 0), (100, 0), (100, 140), (0, 100)], pid="R"), left)
     p = aj.plan(live, one)
     assert list(p["pieces"]) == ["R"] and p["mirror_only"] == ["L"]
+
+
+def _linked(a, b):
+    return [{"OriginPatternID": a, "SymmetricPatternID": b}, {"OriginPatternID": b, "SymmetricPatternID": a}]
+
+
+def test_mirror_axis():
+    r = piece("R", SQUARE, {1: [(110, 50)]}, pid="R")
+    l = piece("L", [(300 - x, y) for x, y in SQUARE], {1: [(190, 50)]}, pid="L")
+    assert aj.mirror_axis(r, l) == 150
+    off = piece("L", [(300 - x, y) for x, y in SQUARE], {1: [(195, 50)]}, pid="L")
+    assert aj.mirror_axis(r, off) is None
+
+
+def test_rebuilt_pair_stays_linked():
+    """Both sides' curves changed as mirror images: the first is rebuilt, the other is its mirror."""
+    live = data(piece("R", SQUARE, {1: [(110, 50)]}, pid="R"),
+                piece("L", [(-x, y) for x, y in SQUARE], {1: [(-110, 50)]}, pid="L"))
+    live["SymmetricDataList"] = _linked("R", "L")
+    target = data(piece("R", SQUARE, {1: [(130, 50)]}, pid="R"),
+                  piece("L", [(-x, y) for x, y in SQUARE], {1: [(-130, 50)]}, pid="L"))
+    p = aj.plan(live, target)
+    assert set(p["rebuild"]) == {"L", "R"} and p["mirror_rebuild"] == {"R": "L"}
+    assert p["mirror_only"] == [] and not p["unsupported"]
+
+
+def test_one_sided_rebuild_rebuilds_the_mirror_too():
+    """Only R's curve changed in the JSON: L is rebuilt as R's mirror, its stale JSON ignored."""
+    l = piece("L", [(-x, y) for x, y in SQUARE], {1: [(-110, 50)]}, pid="L")
+    live = data(piece("R", SQUARE, {1: [(110, 50)]}, pid="R"), l)
+    live["SymmetricDataList"] = _linked("R", "L")
+    p = aj.plan(live, data(piece("R", SQUARE, {1: [(130, 50)]}, pid="R"), copy.deepcopy(l)))
+    assert p["mirror_rebuild"] == {"L": "R"} and "L" in p["rebuild"] and p["mirror_only"] == ["L"]
+
+
+def test_pair_that_is_not_mirrored_is_rebuilt_unlinked():
+    live = data(piece("R", SQUARE, {1: [(110, 50)]}, pid="R"),
+                piece("L", [(-x, y) for x, y in SQUARE], {1: [(-110, 50)]}, pid="L"))
+    live["SymmetricDataList"] = _linked("R", "L")
+    target = data(piece("R", SQUARE, {1: [(130, 50)]}, pid="R"),
+                  piece("L", [(-x, y) for x, y in SQUARE], {1: [(-120, 50)]}, pid="L"))
+    p = aj.plan(live, target)
+    assert p["mirror_rebuild"] == {} and any("link is lost" in n for n in p["notes"])
