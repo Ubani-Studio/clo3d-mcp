@@ -76,3 +76,31 @@ def test_record_from_another_project_does_not_count(tmp_path):
     r = reimport.run(send, str(tmp_path / "new.json"))
     assert r["status"] == "blocked"
     assert r["edit_check"]["base"] is None
+
+
+def test_record_survives_the_untitled_project_after_import(tmp_path):
+    """After an import CLO reports no project path; the next import still finds its record."""
+    d = {"PatternList": [piece("A", 100, 200)], "SeamLinePairGroupList": []}
+    (tmp_path / "new.json").write_text(json.dumps(d))
+    path = {"p": "/projects/A.zprj"}
+
+    def send(cmd, params=None):
+        if cmd == "get_project_info":
+            return {"project_path": path["p"]}
+        if cmd == "get_pattern_list":
+            return {"patterns": [{"name": "A"}]}
+        if params and params.get("function") == "ExportPatternJSON":
+            open(params["args"][0], "w").write(json.dumps(d))
+        f = (params or {}).get("function")
+        if f == "ImportPatternJSON":
+            path["p"] = "NULL"
+        if f == "GetShrinkagePercentage":
+            return {"result": {"Width": 100.0, "Height": 100.0}}
+        if f in ("GetFabricIndexForPattern", "GetArrangementOfPattern", "GetPatternLayer"):
+            return {"result": -1}
+        return {"result": True}
+    reimport.run(send, str(tmp_path / "new.json"), base_json=str(tmp_path / "new.json"), drape=False)
+    reg = json.loads((tmp_path / reimport.REGISTRY).read_text())["by_project"]
+    assert set(reg) == {"/projects/A.zprj", "<unsaved>"}
+    r = reimport.run(send, str(tmp_path / "new.json"), drape=False)
+    assert r["edit_check"]["base"] == reg["<unsaved>"]

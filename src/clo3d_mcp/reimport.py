@@ -270,7 +270,10 @@ def run(send, json_path: str, state_path: str | None = None, label: str = "chang
         return report
     report["imported"] = imported
     registry.pop("last_import", None)        # pre-2026-11-01 single record: it matched any project
+    # ImportPatternJSON leaves CLO with an untitled project (path "NULL"), so the next import in this
+    # session finds the record under "<unsaved>"; the path key serves once the project is reopened.
     registry.setdefault("by_project", {})[project] = imported
+    registry["by_project"]["<unsaved>"] = imported
     if save_as:
         registry["by_project"][os.path.abspath(save_as)] = imported
     json.dump(registry, open(reg_path, "w"), indent=1)
