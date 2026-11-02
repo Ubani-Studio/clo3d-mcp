@@ -691,7 +691,18 @@ def _jsonable(value):
         return [_jsonable(v) for v in value]
     if isinstance(value, dict):
         return {str(k): _jsonable(v) for k, v in value.items()}
-    return repr(value)
+    # CLO API structs (CloApiGraphicDimensions, CloApiGraphicPlacementPoints, ...): public fields
+    fields = {}
+    for k in dir(value):
+        if k.startswith("_"):
+            continue
+        try:
+            v = getattr(value, k)
+        except Exception:
+            continue
+        if not callable(v):
+            fields[k] = _jsonable(v)
+    return {"_type": type(value).__name__, **fields} if fields else repr(value)
 
 
 def handle_list_api(params):
@@ -712,6 +723,25 @@ def handle_list_api(params):
             functions = {f: (getattr(module, f).__doc__ or "").strip() for f in functions}
         result[name] = functions
     return {"modules": result}
+
+
+def handle_api_doc(params):
+    """Docstrings (pybind signatures) of CLO API functions, read-only: {module: {name: doc}}.
+    params: module (optional), names (list) or contains (substring)."""
+    modules = _api_modules()
+    names = set(params.get("names") or [])
+    contains = (params.get("contains") or "").lower()
+    out = {}
+    for mname, module in modules.items():
+        if params.get("module") and mname != params["module"]:
+            continue
+        for attr in dir(module):
+            if attr.startswith("_") or (names and attr not in names) or (contains and contains not in attr.lower()):
+                continue
+            f = getattr(module, attr)
+            if callable(f):
+                out.setdefault(mname, {})[attr] = (getattr(f, "__doc__", None) or "").strip()
+    return out
 
 
 def handle_call_api(params):
@@ -816,6 +846,7 @@ HANDLERS = {
     "add_internal_line": handle_add_internal_line,
     "list_api": handle_list_api,
     "call_api": handle_call_api,
+    "api_doc": handle_api_doc,
 }
 
 if getattr(builtins, "_CLO3D_MCP_NATIVE_PUMP", False):

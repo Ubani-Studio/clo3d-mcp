@@ -17,7 +17,9 @@ reimport_pattern wraps the import so that nothing is lost by accident:
      "force" list, and is the only source of segment elastic (CLO cannot read it back).
   6. Drape: freeze the listed pieces, simulate, unfreeze, simulate.
 
-Graphics and zippers cannot be restored through the API; the tool warns but cannot keep them.
+Graphics are captured before the import (style, piece, centre offset from the piece's bounding-box
+centre, size) and placed back by piece name; rotation cannot be set through the API (reported).
+Zippers have no API; the tool warns but cannot keep them.
 
 State file format (every key optional):
 {
@@ -42,6 +44,7 @@ import json
 import os
 import re
 
+from clo3d_mcp import graphics
 from clo3d_mcp.apply_json import sample
 
 REGISTRY = ".reimport_last.json"
@@ -255,6 +258,13 @@ def run(send, json_path: str, state_path: str | None = None, label: str = "chang
                 report["warnings"].append(f"Fabric {fab} could not be exported; pieces using it keep the default.")
     if len(set(names)) != len(names):
         report["warnings"].append("Duplicate piece names; only the first of each name is captured and restored.")
+    gapi = lambda f, *a: api("utility_api", f, *a)
+    live_by_name = {}
+    for q in live.get("PatternList", []):
+        live_by_name.setdefault(q["Name"], q)
+    graphics_before, gwarn = graphics.capture(gapi, names,
+                                              bbox_of=lambda n: graphics.bbox_from_piece(live_by_name[n], sample))
+    report["warnings"].extend(gwarn)
 
     # 4. strip hidden copies into an immutable copy, import it, record it at once
     imported = os.path.join(work, os.path.basename(stem) + f".{label}.imported.json")
@@ -393,8 +403,20 @@ def run(send, json_path: str, state_path: str | None = None, label: str = "chang
             report["errors"].append(f"{name}: {steps[-1] if steps else 'restore'} failed: {e}")
         restored[name] = done
     report["restored"] = restored
+    if graphics_before:
+        imp = {q["Name"]: q for q in json.load(open(imported))["PatternList"]}
+        now = {}
+        for i, n in enumerate(_piece_names(send)):
+            now.setdefault(n, i)
+        done, gwarn = graphics.restore(gapi, [g for g in graphics_before if g["piece"] in imp], now,
+                                       lambda n: graphics.bbox_from_piece(imp[n], sample))
+        report["graphics_restored"] = done
+        report["warnings"].extend(gwarn)
+        lost = sorted({g["piece"] for g in graphics_before if g["piece"] not in imp})
+        if lost:
+            report["warnings"].append(f"graphics on pieces no longer in the JSON were not restored: {lost}")
     report["warnings"].append("Segment elastic cannot be read from CLO: only the state file's elastic was "
-                              "applied. Graphics and zippers are not restored; re-place them in CLO.")
+                              "applied. Zippers are not restored; re-place them in CLO.")
 
     # 6. drape (always unfreeze, even if a simulation fails)
     if drape:

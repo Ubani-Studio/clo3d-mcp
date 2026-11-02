@@ -24,6 +24,8 @@ import json
 import math
 import os
 
+from . import graphics
+
 TOL = 0.5          # mm: corner positions closer than this count as equal
 CURVE_TOL = 1.5    # mm: allowed gap between predicted and target curve points
 MIN_EDGE = 1.0     # mm: shorter edges count as degenerate
@@ -625,8 +627,9 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
     rebuild=True recreates pieces that corner moves cannot reach (changed curves, edge counts or
     internal lines): new outline and internal lines from the JSON, its seams re-sewn from the JSON,
     settings carried over (fabric, arrangement, layer, shrinkage, grain, particle distance, and
-    elastic from the state file), then the old piece deleted. Graphics on a rebuilt piece and fold
-    angles of its internal lines are not carried over (reported). Simulate afterwards."""
+    elastic from the state file), then the old piece deleted. Graphics on a rebuilt piece are put back
+    at the same offset from its bounding-box centre and the same size (rotation is reported, not set).
+    Fold angles of its internal lines are not carried over (reported). Simulate afterwards."""
     def api(f, *a, module="pattern_api"):
         return send("call_api", {"module": module, "function": f, "args": list(a)})["result"]
 
@@ -697,6 +700,12 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
     # leaders first: a partner is made from its rebuilt leader
     todo_rebuild = [n for n in todo_rebuild if n not in partners] + [n for n in todo_rebuild if n in partners]
     new_idx, captured, order = {}, {}, []
+    gapi = lambda f, *a: api(f, *a, module="utility_api")
+    graphics_before, gwarn = (graphics.capture(gapi, [q["name"] for q in send("get_pattern_list", {})["patterns"]],
+                                               only=set(todo_rebuild),
+                                               bbox_of=lambda n: graphics.bbox_from_piece(lmap[n], sample))
+                                if todo_rebuild else ([], []))
+    report["warnings"].extend(gwarn)
     for name in todo_rebuild:
         index = index_of()
         captured[name] = _capture(api, send, index[name])
@@ -745,17 +754,6 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
             new_idx.pop(name, None)
             if name in order:
                 order.remove(name)
-    try:
-        styles = api("GetGraphicStyleCount", module="utility_api") or 0
-        for st in range(int(styles)):
-            on = api("GetGraphicStylePatternPieceIndices", st, module="utility_api") or []
-            names = [q["name"] for q in send("get_pattern_list", {})["patterns"]]
-            for pi in on:
-                if 0 <= pi < len(names) and names[pi] in new_idx:
-                    report["warnings"].append(f"{names[pi]}: graphic style {st} on it is not carried over")
-    except Exception:
-        pass
-
     # 3. sew the rebuilt pieces' seams from the JSON (the old piece still exists, so indices hold)
     index = index_of()
     sewn, failed = 0, []
@@ -794,6 +792,12 @@ def run(send, json_path: str, work_dir: str, dry_run: bool = False, allow_partia
         elastic = state.get("pieces", {}).get(name, {}).get("elastic", [])
         _restore(api, send, idx, captured[name], elastic, ids, report["warnings"], name)
     report["rebuilt"] = created
+    if graphics_before:
+        index = index_of()
+        done, gwarn = graphics.restore(gapi, [g for g in graphics_before if g["piece"] in created], index,
+                                       lambda n: graphics.bbox_from_piece(tmap[n], sample))
+        report["graphics_restored"] = done
+        report["warnings"].extend(gwarn)
     if created:
         report["warnings"].append("Rebuilt pieces start from their arrangement point: simulate to drape them.")
 
