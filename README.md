@@ -128,6 +128,26 @@ Two pieces:
 └─────────────────┘                   └──────────────────┘                  └────────┘
 ```
 
+## Code mode
+
+Inspired by Cloudflare's [Code Mode](https://blog.cloudflare.com/code-mode/): models write better code against an API than they emit tool calls, and a chain of calls wastes tokens when every intermediate result has to pass through the model. So alongside the individual tools there are two more:
+
+| Tool | What it does |
+|------|-------------|
+| `get_code_api` | Every tool as a Python signature. Filter with `contains` to get the full docs of a few |
+| `run_code` | Run a script with every tool bound as `clo.<tool>(...)`. Only what it prints, plus its `result` variable, comes back |
+
+```python
+pieces = clo.get_pattern_list()["patterns"]
+for p in pieces:
+    clo.set_pattern_name(p["index"], "FRONT-" + p["name"])
+result = {"renamed": len(pieces)}
+```
+
+Renaming 40 pieces is one `run_code` call instead of 41 tool calls, and the 40 intermediate results never reach the model. Extension tools are included automatically. A script can import `json`, `math`, `re`, `statistics`, `itertools` and `collections` and has no file or network access; a failed script returns its output so far with the error and line, and calls already made are not rolled back.
+
+This is a guard rail, not a security boundary: the script runs in the server process, with the same trust as `call_clo_api`.
+
 ## Your own tools
 
 Keep house tools (your blocks, your naming scheme, your grading rules) in your own folder, private if you like, and the server loads them beside the built-ins. No fork.

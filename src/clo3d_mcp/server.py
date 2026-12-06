@@ -11,7 +11,11 @@ from clo3d_mcp.connection import get_connection, CLO3DConnectionError
 mcp = FastMCP(
     "clo3d",
     instructions="Control CLO3D — the industry-standard 3D garment design software. "
-    "Create patterns, manage fabrics, run simulations, export 3D models, and more.",
+    "Create patterns, manage fabrics, run simulations, export 3D models, and more. "
+    "For anything that takes more than two or three calls, or where one call's result feeds the "
+    "next, write a script for run_code (find signatures with get_code_api) instead of calling "
+    "tools one by one: intermediate results stay out of the conversation and only what the "
+    "script prints comes back.",
 )
 
 
@@ -856,3 +860,8 @@ def reload_plugin() -> dict:
 from clo3d_mcp.extensions import load_extensions  # noqa: E402
 
 EXTENSIONS = load_extensions(mcp, _send)
+
+# Code mode comes after the extensions so the script API covers every tool, theirs included.
+from clo3d_mcp import codemode  # noqa: E402
+
+codemode.register(mcp)
